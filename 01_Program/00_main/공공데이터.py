@@ -10,9 +10,10 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -35,6 +36,7 @@ TRAFFIC_TABLE = "S_CRSRD_TRF_1HH"
 INTERSECTION_TABLE = "M_CRSRD_INF"
 CSV_HEADERS = ["시간", "교차로명", "교통량"]
 DEFAULT_FETCH_SIZE = 1000
+DEFAULT_MIN_INTERSECTIONS = 0
 
 MONTH_PATTERN = re.compile(r"\d{6}")
 TIME_TEXT_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
@@ -150,9 +152,7 @@ def _connect_db(env_path: Path) -> Any:
     missing = [name for name in required if not os.getenv(name)]
     if missing:
         raise RuntimeError(
-            "DB 접속 환경변수가 없습니다: "
-            + ", ".join(missing)
-            + f" (.env 경로 확인: {env_path})"
+            "DB 접속 환경변수가 없습니다: " + ", ".join(missing) + f" (.env 경로 확인: {env_path})"
         )
 
     conn = oracledb.connect(
@@ -234,26 +234,35 @@ def _read_month_from_stdin() -> Month:
 
 def _traffic_query_sql() -> str:
     return f"""
-        SELECT TO_CHAR(grouped.TRAFFIC_DT, 'YYYY-MM-DD HH24:MI') AS TIME_TEXT,
-               grouped.INTERSECTION_NAME,
-               grouped.TRAFFIC_VOLUME
+        SELECT TO_CHAR(filtered.TRAFFIC_DT, 'YYYY-MM-DD HH24:MI') AS TIME_TEXT,
+               filtered.INTERSECTION_NAME,
+               filtered.TRAFFIC_VOLUME
         FROM (
-            SELECT t.TOT_DT AS TRAFFIC_DT,
-                   t.NODE_ID,
-                   i.CRSRD_NM AS INTERSECTION_NAME,
-                   SUM(t.TRF_QNTY) AS TRAFFIC_VOLUME
-            FROM {TRAFFIC_TABLE} t
-            JOIN {INTERSECTION_TABLE} i
-              ON i.NODE_ID = t.NODE_ID
-            WHERE t.TOT_DT >= :date_start
-              AND t.TOT_DT < :date_end_next
-            GROUP BY t.TOT_DT,
-                     t.NODE_ID,
-                     i.CRSRD_NM
-        ) grouped
-        ORDER BY grouped.TRAFFIC_DT,
-                 grouped.INTERSECTION_NAME,
-                 grouped.NODE_ID
+            SELECT grouped.TRAFFIC_DT,
+                   grouped.NODE_ID,
+                   grouped.INTERSECTION_NAME,
+                   grouped.TRAFFIC_VOLUME,
+                   COUNT(*) OVER (PARTITION BY grouped.TRAFFIC_DT) AS HOUR_INTERSECTION_COUNT
+            FROM (
+                SELECT t.TOT_DT AS TRAFFIC_DT,
+                       t.NODE_ID,
+                       i.CRSRD_NM AS INTERSECTION_NAME,
+                       SUM(t.TRF_QNTY) AS TRAFFIC_VOLUME
+                FROM {TRAFFIC_TABLE} t
+                JOIN {INTERSECTION_TABLE} i
+                  ON i.NODE_ID = t.NODE_ID
+                WHERE t.TOT_DT >= :date_start
+                  AND t.TOT_DT < :date_end_next
+                GROUP BY t.TOT_DT,
+                         t.NODE_ID,
+                         i.CRSRD_NM
+                HAVING SUM(t.TRF_QNTY) > 0
+            ) grouped
+        ) filtered
+        WHERE filtered.HOUR_INTERSECTION_COUNT >= :min_intersections
+        ORDER BY filtered.TRAFFIC_DT,
+                 filtered.INTERSECTION_NAME,
+                 filtered.NODE_ID
         """
 
 
@@ -261,18 +270,24 @@ def _traffic_count_sql() -> str:
     return f"""
         SELECT COUNT(*)
         FROM (
-            SELECT t.TOT_DT,
-                   t.NODE_ID,
-                   i.CRSRD_NM
-            FROM {TRAFFIC_TABLE} t
-            JOIN {INTERSECTION_TABLE} i
-              ON i.NODE_ID = t.NODE_ID
-            WHERE t.TOT_DT >= :date_start
-              AND t.TOT_DT < :date_end_next
-            GROUP BY t.TOT_DT,
-                     t.NODE_ID,
-                     i.CRSRD_NM
-        )
+            SELECT grouped.TRAFFIC_DT,
+                   COUNT(*) OVER (PARTITION BY grouped.TRAFFIC_DT) AS HOUR_INTERSECTION_COUNT
+            FROM (
+                SELECT t.TOT_DT AS TRAFFIC_DT,
+                       t.NODE_ID,
+                       i.CRSRD_NM
+                FROM {TRAFFIC_TABLE} t
+                JOIN {INTERSECTION_TABLE} i
+                  ON i.NODE_ID = t.NODE_ID
+                WHERE t.TOT_DT >= :date_start
+                  AND t.TOT_DT < :date_end_next
+                GROUP BY t.TOT_DT,
+                         t.NODE_ID,
+                         i.CRSRD_NM
+                HAVING SUM(t.TRF_QNTY) > 0
+            ) grouped
+        ) filtered
+        WHERE filtered.HOUR_INTERSECTION_COUNT >= :min_intersections
         """
 
 
@@ -358,7 +373,11 @@ def _write_csv(
     return rows_written
 
 
-def _verify_csv(output_path: Path, expected_count: int) -> None:
+def _verify_csv(
+    output_path: Path,
+    expected_count: int,
+    min_intersections: int = DEFAULT_MIN_INTERSECTIONS,
+) -> None:
     if not output_path.exists():
         raise RuntimeError(f"CSV 파일이 생성되지 않았습니다: {output_path}")
 
@@ -373,14 +392,40 @@ def _verify_csv(output_path: Path, expected_count: int) -> None:
             raise RuntimeError(f"CSV 헤더가 다릅니다: {header}")
 
         row_count = 0
+        hour_counts: Counter[str] = Counter()
         for row in reader:
             row_count += 1
             if len(row) != len(CSV_HEADERS):
                 raise RuntimeError(f"CSV 컬럼 수가 다릅니다: {row}")
-            _extract_csv_time_text(row[0])
+            time_text = _extract_csv_time_text(row[0])
+            hour_counts[time_text] += 1
+
+            volume_text = row[2].strip()
+            if not volume_text:
+                raise RuntimeError(f"CSV 교통량 값이 비어 있습니다: {row}")
+            try:
+                volume = Decimal(volume_text)
+            except InvalidOperation as exc:
+                raise RuntimeError(f"CSV 교통량 값이 숫자가 아닙니다: {row}") from exc
+            if volume <= 0:
+                raise RuntimeError(f"CSV 교통량 값이 0 이하입니다: {row}")
 
     if row_count != expected_count:
-        raise RuntimeError(f"CSV 행 수가 COUNT 결과와 다릅니다: CSV={row_count}, COUNT={expected_count}")
+        raise RuntimeError(
+            f"CSV 행 수가 COUNT 결과와 다릅니다: CSV={row_count}, COUNT={expected_count}"
+        )
+
+    if min_intersections > 0:
+        incomplete_hours = sorted(
+            (time_text, count)
+            for time_text, count in hour_counts.items()
+            if count < min_intersections
+        )
+        if incomplete_hours:
+            sample = ", ".join(f"{time_text}({count})" for time_text, count in incomplete_hours[:5])
+            raise RuntimeError(
+                f"시간당 최소 교차로 수({min_intersections}) 미만 구간이 포함되어 있습니다: {sample}"
+            )
 
 
 def _parse_args() -> argparse.Namespace:
@@ -393,6 +438,15 @@ def _parse_args() -> argparse.Namespace:
         default=DEFAULT_FETCH_SIZE,
         help=f"DB fetchmany 크기. 기본값: {DEFAULT_FETCH_SIZE}",
     )
+    parser.add_argument(
+        "--min-intersections",
+        type=int,
+        default=DEFAULT_MIN_INTERSECTIONS,
+        help=(
+            "시간당 최소 수집 교차로 수(미만 시간대는 결측/불완전 구간으로 제외). "
+            f"기본값: {DEFAULT_MIN_INTERSECTIONS}"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -403,12 +457,20 @@ def main() -> int:
         month = parse_month(args.month) if args.month else _read_month_from_stdin()
         if args.fetch_size <= 0:
             raise RuntimeError("--fetch-size는 1 이상이어야 합니다.")
+        if args.min_intersections < 0:
+            raise RuntimeError("--min-intersections는 0 이상이어야 합니다.")
 
         date_start, date_end_next = month_bounds(month)
-        params = {"date_start": date_start, "date_end_next": date_end_next}
+        params = {
+            "date_start": date_start,
+            "date_end_next": date_end_next,
+            "min_intersections": args.min_intersections,
+        }
         output_path = output_path_for_month(month, Path(args.output_dir))
 
         print(f"조회 월: {month.text}", flush=True)
+        if args.min_intersections > 0:
+            print(f"시간당 최소 교차로 수 필터: {args.min_intersections:,}개 이상", flush=True)
         print("DB 연결 및 읽기전용 보호 시작", flush=True)
         conn = _connect_db(ENV_PATH)
         print("SET TRANSACTION READ ONLY 완료", flush=True)
@@ -430,7 +492,7 @@ def main() -> int:
             raise RuntimeError(
                 f"저장 행 수가 COUNT 결과와 다릅니다: 저장={rows_written}, COUNT={expected_count}"
             )
-        _verify_csv(output_path, expected_count)
+        _verify_csv(output_path, expected_count, min_intersections=args.min_intersections)
     except ValueError as exc:
         print(f"실행을 중단합니다: {exc}", file=sys.stderr)
         return 1
